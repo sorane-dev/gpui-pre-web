@@ -523,10 +523,10 @@ impl WebWindowInner {
         let Some(Some(bounds)) = self.with_input_handler(|handler| handler.ime_candidate_bounds()) else {
             return;
         };
-        let canvas = self.canvas.get_bounding_client_rect();
+        let (canvas_left, canvas_top) = self.viewport.borrow().canvas_origin;
         self.ime_mirror.place(
-            canvas.left() as f32 + f32::from(bounds.origin.x),
-            canvas.top() as f32 + f32::from(bounds.origin.y),
+            canvas_left + f32::from(bounds.origin.x),
+            canvas_top + f32::from(bounds.origin.y),
             f32::from(bounds.size.height),
         );
     }

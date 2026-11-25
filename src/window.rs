@@ -395,6 +395,7 @@ impl WebWindow {
                 height: px(logical_height),
             };
 
+            inner.viewport.borrow_mut().mark_dirty();
             inner.with_callback(
                 |callbacks| &mut callbacks.resize,
                 |callback| callback(new_size, dpr_f32),
@@ -433,6 +434,7 @@ impl WebWindowInner {
     }
 
     pub(crate) fn notify_viewport_changed(&self) {
+        self.viewport.borrow_mut().mark_dirty();
         self.with_callback(
             |callbacks| &mut callbacks.visual_viewport_changed,
             |callback| callback(),

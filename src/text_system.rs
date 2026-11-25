@@ -31,7 +31,7 @@ use std::{
 
 // Cosmic's font IDs index its loaded-font vector. Keep browser IDs in a disjoint namespace.
 const CANVAS_FONT_BIT: usize = 1 << (usize::BITS - 1);
-const MAX_MEASUREMENTS: usize = 4096;
+const MAX_MEASUREMENTS: usize = 32_768;
 
 pub(crate) struct WebTextSystem {
     native: CosmicTextSystem,
