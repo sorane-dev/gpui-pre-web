@@ -11,6 +11,8 @@ pub(crate) struct WebViewport {
     safe_area_probes: [web_sys::HtmlElement; 4],
     pub(crate) visible_bounds: Bounds<Pixels>,
     pub(crate) insets: WindowInsets,
+    pub(crate) canvas_origin: (f32, f32),
+    dirty: bool,
 }
 
 impl WebViewport {
@@ -21,6 +23,8 @@ impl WebViewport {
             safe_area_probes: [top?, right?, bottom?, left?],
             visible_bounds: Bounds::default(),
             insets: WindowInsets::default(),
+            canvas_origin: (0.0, 0.0),
+            dirty: true,
         };
         let body = document
             .body()
@@ -30,6 +34,10 @@ impl WebViewport {
                 .map_err(|error| anyhow::anyhow!("Failed to attach safe-area probe: {error:?}"))?;
         }
         Ok(viewport)
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 
     pub(crate) fn observe_safe_area(&self, observer: &web_sys::ResizeObserver) {
@@ -45,7 +53,12 @@ impl WebViewport {
         window: &web_sys::Window,
         canvas: &web_sys::HtmlCanvasElement,
     ) -> anyhow::Result<bool> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.dirty = false;
         let canvas_bounds = canvas.get_bounding_client_rect();
+        self.canvas_origin = (canvas_bounds.left() as f32, canvas_bounds.top() as f32);
         let document = window
             .document()
             .ok_or_else(|| anyhow::anyhow!("Missing document"))?;

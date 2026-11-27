@@ -35,6 +35,7 @@ pub(crate) fn collect_candidates(
     let mut font_run = font_runs.next();
     let mut run_end = font_run.map_or(0, |run| run.len);
     let mut candidates = Vec::new();
+    let mut cached_latin: Option<(FontId, bool)> = None;
     for (start, grapheme) in text.grapheme_indices(true) {
         while start >= run_end {
             font_run = font_runs.next();
@@ -51,15 +52,25 @@ pub(crate) fn collect_candidates(
             continue;
         }
         let Some(fallback) = classify_canvas_fallback(grapheme) else {
-            if is_latin_grapheme(grapheme) && browser_latin(run.font_id) {
-                candidates.push(Candidate {
-                    source: start..end,
-                    font_id: run.font_id,
-                    is_emoji: false,
-                    color: false,
-                    latin: true,
-                    glyphs: None,
-                });
+            if is_latin_grapheme(grapheme) {
+                let draws_latin = match cached_latin {
+                    Some((id, allowed)) if id == run.font_id => allowed,
+                    _ => {
+                        let allowed = browser_latin(run.font_id);
+                        cached_latin = Some((run.font_id, allowed));
+                        allowed
+                    }
+                };
+                if draws_latin {
+                    candidates.push(Candidate {
+                        source: start..end,
+                        font_id: run.font_id,
+                        is_emoji: false,
+                        color: false,
+                        latin: true,
+                        glyphs: None,
+                    });
+                }
             }
             continue;
         };
@@ -120,20 +131,48 @@ pub(crate) fn demote_implicit_cjk(
     layout: &mut LineLayout,
     in_requested: impl Fn(FontId, FontId) -> bool,
 ) {
+    if font_runs.is_empty() {
+        return;
+    }
+    let mut pair_cache: SmallVec<[((FontId, FontId), bool); 8]> = SmallVec::new();
     for shaped in &mut layout.runs {
         let face = shaped.font_id;
+        let mut run_idx = 0usize;
+        let mut run_start = 0usize;
+        let mut run_end = font_runs[0].len;
         for glyph in &mut shaped.glyphs {
             if glyph.id.0 == 0 || glyph.is_emoji {
                 continue;
             }
-            let mut offset = 0;
-            let Some(requested) = font_runs.iter().find_map(|run| {
-                offset += run.len;
-                (glyph.index < offset).then_some(run.font_id)
-            }) else {
+            if glyph.index < run_start {
+                run_idx = 0;
+                run_start = 0;
+                run_end = font_runs[0].len;
+            }
+            while glyph.index >= run_end {
+                run_idx += 1;
+                let Some(next_run) = font_runs.get(run_idx) else {
+                    break;
+                };
+                run_start = run_end;
+                run_end += next_run.len;
+            }
+            let Some(requested) = font_runs.get(run_idx).map(|r| r.font_id) else {
                 continue;
             };
-            if requested == face || in_requested(requested, face) {
+            if requested == face {
+                continue;
+            }
+            let allowed = if let Some((_, cached)) =
+                pair_cache.iter().find(|((r, f), _)| *r == requested && *f == face)
+            {
+                *cached
+            } else {
+                let value = in_requested(requested, face);
+                pair_cache.push(((requested, face), value));
+                value
+            };
+            if allowed {
                 continue;
             }
             let Some(grapheme) = text

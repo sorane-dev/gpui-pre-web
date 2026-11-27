@@ -1,4 +1,3 @@
-// Modified by ibis inc. (#209): two-finger touch is turned into PinchEvent (gpui's shared PinchTracker).
 // Also modified by ibis inc.: the hidden IME element is placed at the text being composed, and at the caret on the keydown before the composition starts.
 // Modified by ibis inc. for ibisOffice: ignore IME-processed keydown events
 // (keyCode == 229, is_composing) before dispatching to the application,
@@ -121,6 +120,10 @@ impl TouchIds {
     fn end(&mut self, pointer_id: i32) -> Option<TouchId> {
         self.active.remove(&pointer_id)
     }
+
+    fn len(&self) -> usize {
+        self.active.len()
+    }
 }
 
 impl Default for ClickState {
@@ -227,15 +230,6 @@ impl WebWindowInner {
         EventListenerHandle::add_non_passive(self.canvas.as_ref(), event_name, handler)
     }
 
-    fn dispatch_pinch(&self, position: Point<Pixels>, delta: f32, phase: TouchPhase) {
-        self.dispatch_input(PlatformInput::Pinch(PinchEvent {
-            position,
-            delta,
-            modifiers: Modifiers::default(),
-            phase,
-        }));
-    }
-
     fn dispatch_input(&self, input: PlatformInput) -> Option<DispatchEventResult> {
         self.with_callback(|callbacks| &mut callbacks.input, |callback| callback(input))
     }
@@ -269,6 +263,7 @@ impl WebWindowInner {
             this.canvas.set_pointer_capture(event.pointer_id()).ok();
 
             if pointer_type == "touch" {
+                this.pending_touch_keyboard_focus.set(false);
                 // Android can reopen a manually dismissed keyboard on the
                 // next touch even without another focus() call. Disarm the
                 // still-focused mirror before the browser handles that
@@ -276,34 +271,23 @@ impl WebWindowInner {
                 if this.keyboard_likely_dismissed() {
                     this.ime_mirror.set_virtual_keyboard_enabled(false);
                 }
-                match this.pinch.borrow_mut().down(i64::from(event.pointer_id()), position) {
-                    PinchDown::Single => {}
-                    PinchDown::Ignored => return,
-                    PinchDown::Begin { cancelled, center } => {
-                        // The second finger interrupts the single-touch
-                        // gesture of the first, then the pinch starts.
-                        this.touch_tap_candidate.set(None);
-                        let first = this.touch_ids.borrow_mut().end(cancelled.0 as i32);
-                        if let Some(first_id) = first {
-                            this.dispatch_input(PlatformInput::Touch(TouchEvent {
-                                id: first_id,
-                                phase: TouchPhase::Cancelled,
-                                position: cancelled.1,
-                                predicted_position: None,
-                                force: None,
-                            }));
-                        }
-                        this.state.borrow_mut().mouse_position = center;
-                        this.dispatch_pinch(center, 0.0, TouchPhase::Started);
+                let (touch_id, active_count) = {
+                    let mut ids = this.touch_ids.borrow_mut();
+                    let Some(touch_id) = ids.start(event.pointer_id()) else {
+                        log::error!("exhausted touch identifiers");
                         return;
-                    }
-                }
-                let Some(touch_id) = this.touch_ids.borrow_mut().start(event.pointer_id()) else {
-                    log::error!("exhausted touch identifiers");
-                    return;
+                    };
+                    (touch_id, ids.len())
                 };
+                // The core receives every contact. Keep only the browser's
+                // keyboard-activation guard here: multi-touch must never
+                // re-arm a tap until all contacts have ended.
+                if active_count > 1 {
+                    this.touch_multi_sequence.set(true);
+                    this.touch_tap_candidate.set(None);
+                }
                 this.state.borrow_mut().mouse_position = position;
-                if this.touch_tap_candidate.get().is_none() {
+                if !this.touch_multi_sequence.get() && this.touch_tap_candidate.get().is_none() {
                     this.touch_tap_candidate
                         .set(Some((event.pointer_id(), position)));
                 }
@@ -366,20 +350,13 @@ impl WebWindowInner {
             let position = pointer_position_in_element(&event);
 
             if event.pointer_type() == "touch" {
-                let pinch_up = this.pinch.borrow_mut().up(i64::from(event.pointer_id()), position);
-                match pinch_up {
-                    PinchUp::Single => {}
-                    PinchUp::Ignored => return,
-                    PinchUp::End { center } => {
-                        this.dispatch_pinch(center, 0.0, TouchPhase::Ended);
-                        return;
-                    }
-                }
-                let Some(touch_id) = this.touch_ids.borrow_mut().end(event.pointer_id()) else {
-                    return;
+                let (touch_id, remaining) = {
+                    let mut ids = this.touch_ids.borrow_mut();
+                    let Some(touch_id) = ids.end(event.pointer_id()) else { return };
+                    (touch_id, ids.len())
                 };
                 this.state.borrow_mut().mouse_position = position;
-                let completes_tap = match this.touch_tap_candidate.get() {
+                let completes_tap = !this.touch_multi_sequence.get() && match this.touch_tap_candidate.get() {
                     Some((pointer_id, _)) if pointer_id == event.pointer_id() => {
                         this.touch_tap_candidate.set(None);
                         true
@@ -396,6 +373,9 @@ impl WebWindowInner {
                     predicted_position: None,
                     force: None,
                 }));
+                if remaining == 0 {
+                    this.touch_multi_sequence.set(false);
+                }
 
                 // ibis (#267): the tap has just moved the caret (or started an edit), but the input handler that says a text input is
                 // active is registered when the next frame is painted, which is after this event returns, outside the gesture: iOS
@@ -420,7 +400,11 @@ impl WebWindowInner {
                     && dispatch_result.is_some_and(|result| !result.default_prevented)
                     && this.pointer_targets_text_input(position)
                 {
-                    this.show_virtual_keyboard();
+                    if this.keyboard_focus_on_touch_end {
+                        this.pending_touch_keyboard_focus.set(true);
+                    } else {
+                        this.show_virtual_keyboard();
+                    }
                 }
                 this.schedule_ime_mirror_sync();
                 return;
@@ -502,20 +486,11 @@ impl WebWindowInner {
         self.listen("pointercancel", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
             if event.pointer_type() == "touch" {
-                let pinch_up = this
-                    .pinch
-                    .borrow_mut()
-                    .up(i64::from(event.pointer_id()), pointer_position_in_element(&event));
-                match pinch_up {
-                    PinchUp::Single => {}
-                    PinchUp::Ignored => return,
-                    PinchUp::End { center } => {
-                        this.dispatch_pinch(center, 0.0, TouchPhase::Ended);
-                        return;
-                    }
-                }
-                let Some(touch_id) = this.touch_ids.borrow_mut().end(event.pointer_id()) else {
-                    return;
+                this.pending_touch_keyboard_focus.set(false);
+                let (touch_id, remaining) = {
+                    let mut ids = this.touch_ids.borrow_mut();
+                    let Some(touch_id) = ids.end(event.pointer_id()) else { return };
+                    (touch_id, ids.len())
                 };
                 if let Some((pointer_id, _)) = this.touch_tap_candidate.get()
                     && pointer_id == event.pointer_id()
@@ -529,6 +504,9 @@ impl WebWindowInner {
                     predicted_position: None,
                     force: None,
                 }));
+                if remaining == 0 {
+                    this.touch_multi_sequence.set(false);
+                }
             } else {
                 this.pressed_button.set(None);
             }
@@ -538,9 +516,15 @@ impl WebWindowInner {
     /// Cancels touch default handling separately because iOS does not consistently
     /// transfer pointer-event cancellation to the corresponding touch event.
     fn register_touch_end(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::clone(self);
         self.listen_non_passive("touchend", move |event: JsValue| {
             let event: web_sys::Event = event.unchecked_into();
             event.prevent_default();
+            // iOS WebKit can accept DOM focus during pointerup without
+            // opening the keyboard. Use touchend for taps accepted by GPUI.
+            if this.pending_touch_keyboard_focus.replace(false) {
+                this.show_virtual_keyboard();
+            }
         })
     }
 
@@ -550,10 +534,10 @@ impl WebWindowInner {
         let Some(Some(bounds)) = self.with_input_handler(|handler| handler.ime_candidate_bounds()) else {
             return;
         };
-        let canvas = self.canvas.get_bounding_client_rect();
+        let (canvas_left, canvas_top) = self.viewport.borrow().canvas_origin;
         self.ime_mirror.place(
-            canvas.left() as f32 + f32::from(bounds.origin.x),
-            canvas.top() as f32 + f32::from(bounds.origin.y),
+            canvas_left + f32::from(bounds.origin.x),
+            canvas_top + f32::from(bounds.origin.y),
             f32::from(bounds.size.height),
         );
     }
@@ -577,17 +561,13 @@ impl WebWindowInner {
 
     /// Aligns the software keyboard with the text input targeted by a touch tap.
     ///
-    /// Mobile browsers show the keyboard only when an editable element is
-    /// focused from within a user gesture, so this runs while the tap's
-    /// `pointerup` is still on the stack (by which point GPUI has usually
-    /// painted a frame since the `MouseDown`, so the input handler reflects
-    /// the tap's focus change). This also handles an editable tap after manual
-    /// dismissal, when editability stayed true and no focus transition fires.
+    /// Keep the focus call in the browser's touch gesture so it can open the
+    /// keyboard, including when reopening it after manual dismissal.
     ///
     /// We don't use `navigator.virtualKeyboard` here because it's
     /// Chromium-only.
     pub(crate) fn show_virtual_keyboard(self: &Rc<Self>) {
-        if !self.touch_input {
+        if !self.touch_input || self.touch_multi_sequence.get() {
             return;
         }
         let was_enabled = self.ime_mirror.virtual_keyboard_enabled();
@@ -676,16 +656,6 @@ impl WebWindowInner {
             let position = pointer_position_in_element(&event);
 
             if event.pointer_type() == "touch" {
-                let pinch_move = this.pinch.borrow_mut().moved(i64::from(event.pointer_id()), position);
-                match pinch_move {
-                    PinchMove::Single => {}
-                    PinchMove::Ignored => return,
-                    PinchMove::Update { center, delta } => {
-                        this.state.borrow_mut().mouse_position = center;
-                        this.dispatch_pinch(center, delta, TouchPhase::Moved);
-                        return;
-                    }
-                }
                 let Some(touch_id) = this.touch_ids.borrow().active(event.pointer_id()) else {
                     return;
                 };
