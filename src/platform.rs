@@ -707,7 +707,7 @@ impl Platform for WebPlatform {
                         Ok(blob) => blob.into(),
                         Err(_) => continue,
                     },
-                    ImageFormat::Svg => svg_to_png_promise(image.bytes.clone()).into(),
+                    ImageFormat::Svg => svg_to_png_promise(image.bytes.to_vec()).into(), // Modified by ibis inc.: Image::bytes is shared (Arc<[u8]>, ibisOffice #323).
                     _ => continue,
                 };
                 let _ = js_sys::Reflect::set(&record, &"image/png".into(), &value);
