@@ -20,7 +20,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
     WindowInsets, WindowParams, WindowVisibility, px,
 };
-use gpui_wgpu::{WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use wasm_bindgen::prelude::*;
 
 #[derive(Default)]
@@ -56,6 +56,12 @@ pub(crate) struct WebWindowMutableState {
 }
 
 pub(crate) struct WebWindowInner {
+    /// The graphics context is being made again (the device was lost or taken away): `recover_graphics` is at it (ibisOffice #323 (d)).
+    pub(crate) recovering: Cell<bool>,
+    /// The context the renderer was recovered over (kept as long as the window is).
+    pub(crate) recovered_context: RefCell<Option<WgpuContext>>,
+    /// The browser graphics the window was made over, to ask for the same again.
+    pub(crate) backend_preference: WebBackendPreference,
     pub(crate) browser_window: web_sys::Window,
     pub(crate) canvas: web_sys::HtmlCanvasElement,
     pub(crate) ime_mirror: ImeMirror,
@@ -217,7 +223,14 @@ impl WebWindow {
 
         let is_mac = is_mac_platform(&browser_window);
 
+        let backend_preference = match context.backend() {
+            gpui_wgpu::WgpuBackend::Gl => WebBackendPreference::WebGl,
+            _ => WebBackendPreference::WebGpu,
+        };
         let inner = Rc::new(WebWindowInner {
+            recovering: Cell::new(false),
+            recovered_context: RefCell::new(None),
+            backend_preference,
             browser_window,
             canvas,
             ime_mirror,
@@ -479,6 +492,42 @@ impl WebWindowInner {
         *self.raf_function.borrow_mut() = Some(js_func);
 
         closure
+    }
+
+    /// Makes the graphics context and the renderer again (ibisOffice #323 (d)), once: the old device is gone (`GPUDevice.lost`), so the new one comes from the same canvas
+    /// (`WgpuContext::new_web`), the renderer is made over it keeping the window's sprite atlas (emptied), and a frame that draws everything is asked for. Until then `draw`
+    /// does nothing (the last picture stays). When it cannot be made (WebGL2's context lost, which a canvas does not come back from) it is said once and the window stays as it was.
+    pub(crate) fn recover_graphics(this: &Rc<Self>) {
+        if this.recovering.replace(true) {
+            return;
+        }
+        log::warn!("Browser graphics device lost; making it again");
+        let inner = Rc::clone(this);
+        wasm_bindgen_futures::spawn_local(async move {
+            match WgpuContext::new_web(&inner.canvas, inner.backend_preference).await {
+                Ok(PreparedWebGraphics { context, surface }) => {
+                    let recovered = inner.state.borrow_mut().renderer.recover_web(&context, surface);
+                    match recovered {
+                        Ok(()) => {
+                            *inner.recovered_context.borrow_mut() = Some(context);
+                            inner.recovering.set(false);
+                            inner.with_callback(
+                                |callbacks| &mut callbacks.request_frame,
+                                |callback| {
+                                    callback(RequestFrameOptions {
+                                        require_presentation: false,
+                                        force_render: true,
+                                    })
+                                },
+                            );
+                            inner.wake_frame_loop();
+                        }
+                        Err(error) => log::error!("Browser graphics could not be made again: {error:#}"),
+                    }
+                }
+                Err(error) => log::error!("Browser graphics could not be made again: {error:#}"),
+            }
+        });
     }
 
     pub(crate) fn wake_frame_loop(&self) {
@@ -1007,6 +1056,11 @@ impl PlatformWindow for WebWindow {
             drop(state);
         }
 
+        if self.inner.state.borrow().renderer.device_lost() {
+            // The browser took the graphics device away (ibisOffice #323 (d)): a new one is made over the same canvas, and the window draws again when it is there.
+            WebWindowInner::recover_graphics(&self.inner);
+            return;
+        }
         self.inner.state.borrow_mut().renderer.draw(scene);
     }
 
