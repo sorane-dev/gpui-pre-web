@@ -707,10 +707,10 @@ impl CanvasFont {
         };
         let mut families = Vec::new();
         if !color && is_latin_grapheme(text) {
-            families.extend(self.latin_family().map(quote_family));
+            families.extend(self.latin_family().map(format_css_family));
         }
         if !color && !self.descriptor.family.starts_with('.') {
-            families.push(quote_family(&self.descriptor.family));
+            families.push(format_css_family(&self.descriptor.family));
         }
         if let Some(fallbacks) = &self.descriptor.fallbacks {
             families.extend(
@@ -718,7 +718,7 @@ impl CanvasFont {
                     .fallback_list()
                     .iter()
                     .filter(|family| !family.is_empty())
-                    .map(|family| quote_family(family)),
+                    .map(|family| format_css_family(family)),
             );
         }
         // ibis: a Japanese character no named family covers is drawn in a gothic face the viewer's system has (the Mac's Hiragino,
@@ -731,18 +731,22 @@ impl CanvasFont {
             let list: &[&str] = if serif { &MINCHO_FAMILIES } else { &GOTHIC_FAMILIES };
             families.extend(list.iter().map(|family| quote_family(family)));
         }
-        families.push(
-            if color {
-                "emoji"
-            } else if self.monospace {
-                "monospace"
-            } else if serif {
-                "serif"
-            } else {
-                "sans-serif"
+        if color {
+            if !families.iter().any(|family| family == "emoji") {
+                families.push("emoji".to_owned());
             }
-            .to_owned(),
-        );
+        } else if !families.iter().any(|family| is_css_generic_family(family)) {
+            families.push(
+                if self.monospace {
+                    "monospace"
+                } else if serif {
+                    "serif"
+                } else {
+                    "sans-serif"
+                }
+                .to_owned(),
+            );
+        }
         Ok(format!(
             "{style} {} {font_size}px {}",
             self.descriptor.weight.0,
@@ -772,6 +776,33 @@ const MINCHO_FAMILIES: [&str; 6] = [
     "Noto Serif JP",
     "IPAexMincho",
 ];
+
+fn is_css_generic_family(name: &str) -> bool {
+    matches!(
+        name,
+        "serif"
+            | "sans-serif"
+            | "monospace"
+            | "cursive"
+            | "fantasy"
+            | "system-ui"
+            | "ui-serif"
+            | "ui-sans-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "emoji"
+            | "math"
+            | "fangsong"
+    )
+}
+
+fn format_css_family(family: &str) -> String {
+    if is_css_generic_family(family) {
+        family.to_owned()
+    } else {
+        quote_family(family)
+    }
+}
 
 fn quote_family(family: &str) -> String {
     let mut quoted = String::from("\"");
