@@ -5,6 +5,7 @@
 // preventing duplicate character entry and unwanted cell navigation on commit.
 // Also modified by ibis inc. (#267): a recognized touch tap draws the pending frame inside the tap's `pointerup`, so the soft keyboard
 // is asked for while iOS Safari still counts the call as part of the user's gesture.
+// Modified by ibis inc. for ibisOffice (2026-12-03): the unused `PinchTracker` import is removed (no warnings).
 
 use std::{collections::HashMap, rc::Rc};
 
@@ -12,7 +13,7 @@ use gpui::{
     ImeClause, Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
     Image, ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    PinchDown, PinchEvent, PinchMove, PinchTracker, PinchUp, Pixels, PlatformInput, Point, RequestFrameOptions, ScrollDelta, ScrollWheelEvent, TouchEvent, TouchId, TouchPhase,
+    PinchDown, PinchEvent, PinchMove, PinchUp, Pixels, PlatformInput, Point, RequestFrameOptions, ScrollDelta, ScrollWheelEvent, TouchEvent, TouchId, TouchPhase,
     point, px,
 };
 use wasm_bindgen::prelude::*;
