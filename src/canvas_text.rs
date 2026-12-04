@@ -21,14 +21,18 @@ pub(crate) struct CanvasTextMetrics {
     pub(crate) descent: f32,
 }
 
+const MIN_RASTER_CACHE_DIMENSION: u32 = 256;
+
 struct TextCanvas {
     canvas: OffscreenCanvas,
     context: OffscreenCanvasRenderingContext2d,
+    configured: bool,
+    last_font: String,
 }
 
 impl TextCanvas {
     fn new() -> Result<Self> {
-        let canvas = OffscreenCanvas::new(1, 1)
+        let canvas = OffscreenCanvas::new(MIN_RASTER_CACHE_DIMENSION, MIN_RASTER_CACHE_DIMENSION)
             .map_err(|error| anyhow!("creating text OffscreenCanvas: {error:?}"))?;
         let options = js_sys::Object::new();
         // Every rasterized glyph is read back for upload into GPUI's atlas.
@@ -45,30 +49,75 @@ impl TextCanvas {
             .context("OffscreenCanvas 2D text rendering is unavailable")?
             .dyn_into::<OffscreenCanvasRenderingContext2d>()
             .map_err(|error| anyhow!("unexpected OffscreenCanvas 2D context: {error:?}"))?;
-        Ok(Self { canvas, context })
+        Ok(Self {
+            canvas,
+            context,
+            configured: false,
+            last_font: String::new(),
+        })
     }
 
-    fn configure(&self, css_font: &str) -> Result<()> {
+    fn ensure_size(&mut self, width: u32, height: u32) {
+        let current_w = self.canvas.width();
+        let current_h = self.canvas.height();
+        if width <= current_w && height <= current_h {
+            return;
+        }
+        let target_w = width.max(current_w).max(MIN_RASTER_CACHE_DIMENSION);
+        let target_h = height.max(current_h).max(MIN_RASTER_CACHE_DIMENSION);
+        // If growing would exceed the pixel cap (e.g. a very wide banner followed by a tall glyph),
+        // shrink to the exact requested dimensions instead.
+        let (next_w, next_h) = if usize::try_from(target_w)
+            .ok()
+            .and_then(|w| usize::try_from(target_h).ok().and_then(|h| w.checked_mul(h)))
+            .is_some_and(|pixels| pixels <= MAX_RASTER_PIXELS)
+        {
+            (target_w, target_h)
+        } else {
+            (width, height)
+        };
+        if next_h < current_h {
+            self.canvas.set_height(next_h);
+        }
+        if self.canvas.width() != next_w {
+            self.canvas.set_width(next_w);
+        }
+        if self.canvas.height() != next_h {
+            self.canvas.set_height(next_h);
+        }
+        // Resizing a 2D canvas resets its state.
+        self.configured = false;
+        self.last_font.clear();
+    }
+
+    fn configure(&mut self, css_font: &str) -> Result<()> {
         ensure!(!css_font.trim().is_empty(), "Canvas text font is empty");
-        // An invalid CSS font assignment is ignored by Canvas. Reset first so
-        // it cannot accidentally inherit the preceding request's font.
-        self.context.set_font("10px sans-serif");
-        self.context.set_font(css_font);
-        self.context.set_text_align("left");
-        self.context.set_text_baseline("alphabetic");
-        // Modified by ibis inc.: the glyph's coverage is the alpha of black text. Skia picks its contrast and gamma table by the brightness
-        // of the text's colour and thickens light text (the alpha of the same glyph summed 25 to 34 % higher in white than in black on
-        // Windows' Chrome: Times New Roman 307,528 against 229,459, Consolas 339,187 against 272,489, Georgia 362,363 against 279,552),
-        // so white made black text look bold. The colour is multiplied in by the shader.
-        self.context.set_fill_style_str("black");
-        // web-sys does not expose direction on the offscreen 2D context.
-        let assigned = js_sys::Reflect::set(
-            self.context.as_ref(),
-            &JsValue::from_str("direction"),
-            &JsValue::from_str("ltr"),
-        )
-        .map_err(|error| anyhow!("setting Canvas text direction: {error:?}"))?;
-        ensure!(assigned, "Canvas text direction could not be set");
+        if !self.configured {
+            self.context.set_text_align("left");
+            self.context.set_text_baseline("alphabetic");
+            // Modified by ibis inc.: the glyph's coverage is the alpha of black text. Skia picks its contrast and gamma table by the brightness
+            // of the text's colour and thickens light text (the alpha of the same glyph summed 25 to 34 % higher in white than in black on
+            // Windows' Chrome: Times New Roman 307,528 against 229,459, Consolas 339,187 against 272,489, Georgia 362,363 against 279,552),
+            // so white made black text look bold. The colour is multiplied in by the shader.
+            self.context.set_fill_style_str("black");
+            // web-sys does not expose direction on the offscreen 2D context.
+            let assigned = js_sys::Reflect::set(
+                self.context.as_ref(),
+                &JsValue::from_str("direction"),
+                &JsValue::from_str("ltr"),
+            )
+            .map_err(|error| anyhow!("setting Canvas text direction: {error:?}"))?;
+            ensure!(assigned, "Canvas text direction could not be set");
+            self.configured = true;
+        }
+        if self.last_font != css_font {
+            // An invalid CSS font assignment is ignored by Canvas. Reset first so
+            // it cannot accidentally inherit the preceding request's font.
+            self.context.set_font("10px sans-serif");
+            self.context.set_font(css_font);
+            self.last_font.clear();
+            self.last_font.push_str(css_font);
+        }
         Ok(())
     }
 }
@@ -180,16 +229,7 @@ pub(crate) fn rasterize(
         .context("Canvas text raster byte count overflow")?;
 
     with_canvas(|canvas| {
-        // Shrink before growing so intermediate canvas sizes obey the pixel cap.
-        if height < canvas.canvas.height() {
-            canvas.canvas.set_height(height);
-        }
-        if canvas.canvas.width() != width {
-            canvas.canvas.set_width(width);
-        }
-        if canvas.canvas.height() != height {
-            canvas.canvas.set_height(height);
-        }
+        canvas.ensure_size(width, height);
         canvas.configure(css_font)?;
         canvas
             .context

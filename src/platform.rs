@@ -68,6 +68,7 @@ impl WebGestures {
         Self {
             tuning: GestureTuning {
                 scroll_physics,
+                two_finger_scroll: false,
                 ..GestureTuning::default()
             },
         }

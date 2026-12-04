@@ -1,4 +1,3 @@
-// Modified by ibis inc. (#209): holds the PinchTracker for two-finger touch.
 // Modified by ibis inc. for ibisOffice: `update_ime_position` moves the hidden IME element, which is also put at the caret after every frame.
 // Also modified by ibis inc. (#267): an iPad (iPadOS Safari, which answers as a Mac) is touch input.
 
@@ -69,11 +68,13 @@ pub(crate) struct WebWindowInner {
     pub(crate) has_device_pixel_support: bool,
     pub(crate) is_mac: bool,
     pub(crate) touch_input: bool,
+    pub(crate) keyboard_focus_on_touch_end: bool,
+    pub(crate) pending_touch_keyboard_focus: Cell<bool>,
     pub(crate) state: RefCell<WebWindowMutableState>,
     pub(crate) callbacks: RefCell<WebWindowCallbacks>,
     pub(crate) click_state: RefCell<ClickState>,
     pub(crate) touch_ids: RefCell<TouchIds>,
-    pub(crate) pinch: RefCell<gpui::PinchTracker>,
+    pub(crate) touch_multi_sequence: Cell<bool>,
     pub(crate) pressed_button: Cell<Option<MouseButton>>,
     pub(crate) last_physical_size: Cell<(u32, u32)>,
     pub(crate) notify_scale: Cell<bool>,
@@ -222,6 +223,14 @@ impl WebWindow {
         };
 
         let is_mac = is_mac_platform(&browser_window);
+        // iPadOS can advertise a desktop Mac user agent.
+        let navigator = browser_window.navigator();
+        let keyboard_focus_on_touch_end = navigator.user_agent().is_ok_and(|ua| {
+            ua.contains("iPhone")
+                || ua.contains("iPad")
+                || ua.contains("iPod")
+                || (is_mac && navigator.max_touch_points() > 0)
+        });
 
         let backend_preference = match context.backend() {
             gpui_wgpu::WgpuBackend::Gl => WebBackendPreference::WebGl,
@@ -238,11 +247,13 @@ impl WebWindow {
             has_device_pixel_support,
             is_mac,
             touch_input,
+            keyboard_focus_on_touch_end,
+            pending_touch_keyboard_focus: Cell::new(false),
             state: RefCell::new(mutable_state),
             callbacks: RefCell::new(WebWindowCallbacks::default()),
             click_state: RefCell::new(ClickState::default()),
             touch_ids: RefCell::new(TouchIds::default()),
-            pinch: RefCell::new(gpui::PinchTracker::default()),
+            touch_multi_sequence: Cell::new(false),
             pressed_button: Cell::new(None),
             last_physical_size: Cell::new((0, 0)),
             notify_scale: Cell::new(false),
@@ -401,6 +412,7 @@ impl WebWindow {
                 height: px(logical_height),
             };
 
+            inner.viewport.borrow_mut().mark_dirty();
             inner.with_callback(
                 |callbacks| &mut callbacks.resize,
                 |callback| callback(new_size, dpr_f32),
@@ -439,6 +451,7 @@ impl WebWindowInner {
     }
 
     pub(crate) fn notify_viewport_changed(&self) {
+        self.viewport.borrow_mut().mark_dirty();
         self.with_callback(
             |callbacks| &mut callbacks.visual_viewport_changed,
             |callback| callback(),
