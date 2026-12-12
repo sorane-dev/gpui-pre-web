@@ -35,7 +35,9 @@ zed-version = "0.1.0"
 zed-rev = "bcf6582ce3500df93a8a39366640173e6786cea6"
 
 [features]
-default = ["multithreaded"]
+# The thread helper uses dynamic JavaScript and needs shared Wasm memory.
+# Embeddable builds use the single-threaded dispatcher by default.
+default = []
 multithreaded = [
     "dep:wasm_thread",
     "scheduler/wasm-threads",
